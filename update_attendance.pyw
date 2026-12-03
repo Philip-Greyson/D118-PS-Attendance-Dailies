@@ -151,8 +151,8 @@ def get_cycle_day_letter(cur: any, school_id: int) -> str | None:
         print(f'DBUG: Found cycle day letter {result[0]} for building {school_id} on {TODAY}', file=log)
         return result[0]
     else:
-        print(f'ERROR: Could not find a cycle day letter for building {school_id} on {TODAY}, the special day code coverage check will fall back to the TOTAL_PERIODS constant')
-        print(f'ERROR: Could not find a cycle day letter for building {school_id} on {TODAY}, the special day code coverage check will fall back to the TOTAL_PERIODS constant', file=log)
+        print(f'WARN: Could not find a cycle day letter for building {school_id} on {TODAY}, the special day code coverage check will fall back to the TOTAL_PERIODS constant')
+        print(f'WARN: Could not find a cycle day letter for building {school_id} on {TODAY}, the special day code coverage check will fall back to the TOTAL_PERIODS constant', file=log)
         return None
 
 def get_student_scheduled_period_count(cur: any, student_id: int, school_id: int, cycle_day_letter: str, exclude_ada: bool) -> int | None:
