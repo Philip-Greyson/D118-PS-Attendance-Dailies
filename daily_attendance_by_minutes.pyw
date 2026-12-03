@@ -9,16 +9,31 @@ HALFDAY_CREDIT_MIN_MINUTES earns a half day and gets the half-day absence code, 
 Existing daily codes are overridden if the underlying meeting attendance has since changed (e.g. a parent
 called in the next day to excuse an absence), and a final pass each day corrects students who no longer meet any threshold back to present.
 
+Any student whose day needs human review (conflicting codes in one period, more than one absence type in a day, or a special day code alongside
+other meeting codes) is written to a separate decisions log, which is emailed to ATTENDANCE_DECISION_EMAIL through the Gmail API at the end of the
+run if it has anything in it. A test run writes no codes and sends that email to TEST_EMAIL instead.
+
 Needs oracledb: pip install oracledb --upgrade
 Needs the ACME PowerSchool library from https://easyregpro.com/acme.php
+Needs the google-api-python-client, google-auth-httplib2 and the google-auth-oauthlib
+pip install --upgrade google-api-python-client google-auth-httplib2 google-auth-oauthlib
 """
 
+import base64
 import datetime
+import html
 import json
 import os
+from email.message import EmailMessage
+from email.utils import formataddr
 
 import acme_powerschool
 import oracledb
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 # PowerSchool API credentials
 D118_API_ID = os.environ.get("POWERSCHOOL_API_ID_2")
@@ -46,6 +61,17 @@ SUSPENDED_PERIOD_CODES = ['OSS', 'OSSH']  # meeting attendance codes to count as
 SPECIAL_ONLY_DAY_CODES = ['MH', 'HBT', 'HOS', 'DC', 'PRM']  # codes that if there are even one of, it will mark the day with the same code. These are typically special attendance codes that override any other attendance for the day. The middle schools do not use the TR, TH, or ME codes that the high school does
 ELEARNING_PERIOD_CODES = ['PEL']  # e-learning present codes, which work in reverse of absences - the more minutes of these they have, the more of an e-learning day they get credit for
 
+ATTENDANCE_DECISION_EMAIL = os.environ.get('ATTENDANCE_NOTIFICATIONS_EMAIL')
+
+# Decision notification email configuration
+DECISION_LOG_FILE = 'MiddleSchoolAttDecisionsLog.txt'  # separate log holding only the students that need a human decision, rewritten every run and emailed at the end if it is not empty
+SCOPES = ['https://www.googleapis.com/auth/gmail.compose']  # Google API scopes used to send the email. If modifying these scopes, delete the token.json file so it gets regenerated
+GOOGLE_CREDENTIALS_FILE = 'credentials.json'  # the OAuth client file downloaded from the Google Cloud project
+GOOGLE_TOKEN_FILE = 'token.json'  # stores the access and refresh tokens, created automatically the first time the authorization flow is completed
+FROM_NAME = 'D118 Attendance'  # the display name of the email that it will be sent from. This can differ from the actual account name that is used
+FROM_ADDRESS = 'do_not_reply@d118.org'  # the email address it will come from. This needs to match whatever account is used to sign in to generate the token, otherwise it wont work
+DECISION_EMAIL_SUBJECT = 'Middle School Attendance Decisions Needed'  # subject line of the notification email, the run date gets appended to the end of it
+
 # map each absence type to its meeting codes and the daily codes it results in, so the minute processing can loop over types instead of repeating itself
 ABSENCE_TYPES = {
     'excused': {'period_codes': EXCUSED_PERIOD_CODES, 'fullday_code': 'AB', 'halfday_code': 'HA'},
@@ -59,9 +85,12 @@ ADMIN_OVERRIDE_CHECK_CODES = ['AB', 'HA', 'UA', 'UH', 'OSS', 'OSSH', *SPECIAL_ON
 OVERRIDE_EXISTING_DAYCODE = True  # Whether to override existing daily attendance codes for the day, so codes whose underlying meeting attendance has since changed get corrected
 
 DRY_RUN = True  # If True, will not make any changes, just log what would be done
+TEST_RUN = False  # If True, will not make any changes (same as a dry run), and the decisions email goes to TEST_EMAIL instead of the real recipient
+TEST_EMAIL = ''  # the address the decisions email is sent to during a test run. Normally left blank, only filled in while testing
 
 print(f'DBUG: DB Username: {DB_UN} | DB Password: {DB_PW} | DB Server: {DB_CS}')
 print(f'DBUG: Dry Run is set to {DRY_RUN}')
+print(f'DBUG: Test Run is set to {TEST_RUN}')
 
 def create_daily_attendance(ps: any, school_id: int, calendar_day: int, student_id: int, year_id: int, attendance_code_id: int, comment: str, log: any) -> None:
     """Create or update a daily attendance record via PowerSchool API."""
@@ -291,11 +320,11 @@ def apply_daily_code(ps: any, cur: any, stu_name: str, stu_num: str, stu_id: int
     else:
         comment_string = base_comment
 
-    if not DRY_RUN:
+    if not DRY_RUN and not TEST_RUN:  # a test run never writes codes either, it only changes where the decisions email goes
         create_daily_attendance(ps, school, calendar_day, stu_id, year_id, target_code_id, comment_string, log)
     else:
-        print(f'WARN: Dry run enabled, would have created/updated day code {target_code} for student {stu_name} with student number {stu_num} for {TODAY}. Comment string: {comment_string}')
-        print(f'WARN: Dry run enabled, would have created/updated day code {target_code} for student {stu_name} with student number {stu_num} for {TODAY}. Comment string: {comment_string}', file=log)
+        print(f'WARN: Dry or test run enabled, would have created/updated day code {target_code} for student {stu_name} with student number {stu_num} for {TODAY}. Comment string: {comment_string}')
+        print(f'WARN: Dry or test run enabled, would have created/updated day code {target_code} for student {stu_name} with student number {stu_num} for {TODAY}. Comment string: {comment_string}', file=log)
 
 def get_students_with_codes(cur: any, school_id: int, codes: list) -> list:
     """Get every student at a school who has at least one of the supplied meeting codes on the current TODAY date, returned as a list of (name, student number, student ID) tuples."""
@@ -312,6 +341,111 @@ def get_students_with_codes(cur: any, school_id: int, codes: list) -> list:
         print(f'ERROR while finding students with codes {codes} at building {school_id}: {er}')
         print(f'ERROR while finding students with codes {codes} at building {school_id}: {er}', file=log)
     return students
+
+def record_decision(school: int, stu_name: str, stu_num: str, issue: str) -> None:
+    """Write one student that needs a human decision to the separate decisions log, which gets emailed out at the end of the run."""
+    # one line per decision, laid out so the person reading the email can go straight to the student and date in PowerSchool
+    print(f'{TODAY.strftime("%Y-%m-%d")} | Building {school} | {stu_name} ({stu_num}) | {issue}', file=decision_log)
+
+def get_google_credentials() -> Credentials:
+    """Load the saved Google token, refreshing it or running the browser authorization flow if needed, and return the usable credentials."""
+    creds = None
+    # the token file stores the user's access and refresh tokens, and is created automatically when the authorization flow completes for the first time
+    if os.path.exists(GOOGLE_TOKEN_FILE):
+        creds = Credentials.from_authorized_user_file(GOOGLE_TOKEN_FILE, SCOPES)
+    # if there are no (valid) credentials available, refresh them if possible, otherwise let the user log in
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            flow = InstalledAppFlow.from_client_secrets_file(GOOGLE_CREDENTIALS_FILE, SCOPES)
+            creds = flow.run_local_server(port=0)
+        # save the credentials for the next run
+        with open(GOOGLE_TOKEN_FILE, 'w') as token:
+            token.write(creds.to_json())
+    return creds
+
+def send_decision_email() -> None:
+    """Read the decisions log and email its contents to the attendance decision contact, doing nothing if no decisions were recorded this run."""
+    try:
+        with open(DECISION_LOG_FILE) as decision_file:
+            decisions = decision_file.read().strip()
+    except Exception as er:
+        print(f'ERROR while reading the decisions log {DECISION_LOG_FILE}, no notification email will be sent: {er}')
+        print(f'ERROR while reading the decisions log {DECISION_LOG_FILE}, no notification email will be sent: {er}', file=log)
+        return
+
+    if not decisions:  # nothing needed a human this run, so there is no reason to send anything
+        print('INFO: No attendance decisions were recorded this run, no notification email needed')
+        print('INFO: No attendance decisions were recorded this run, no notification email needed', file=log)
+        return
+
+    # during a test run the email goes to the test address instead of the real attendance contact
+    if TEST_RUN:
+        to_email = TEST_EMAIL
+        if not to_email:  # a test run with no test address filled in has nowhere safe to send to, so refuse rather than fall back to the real recipient
+            print('ERROR: Test run is enabled but TEST_EMAIL is blank, no notification email sent')
+            print('ERROR: Test run is enabled but TEST_EMAIL is blank, no notification email sent', file=log)
+            return
+    else:
+        to_email = ATTENDANCE_DECISION_EMAIL
+        if not to_email:  # the environment variable holding the recipient is missing, so there is nobody to send it to
+            print('ERROR: Attendance decisions were recorded but the ATTENDANCE_NOTIFICATIONS_EMAIL environment variable is not set, no notification email sent')
+            print('ERROR: Attendance decisions were recorded but the ATTENDANCE_NOTIFICATIONS_EMAIL environment variable is not set, no notification email sent', file=log)
+            return
+
+    decision_count = len(decisions.splitlines())  # one line was written per decision, so the line count is the number of decisions
+    print(f'INFO: {decision_count} attendance decision(s) recorded this run, sending a notification email to {to_email}')
+    print(f'INFO: {decision_count} attendance decision(s) recorded this run, sending a notification email to {to_email}', file=log)
+
+    # get the HTML format for each decision so we can include them in the rich email version
+    decision_items = ''
+    for decision_line in decisions.splitlines():
+        # escape each line so any special characters in a student name (like & or <) can't break the html layout
+        decision_items = f'{decision_items}<li>{html.escape(decision_line)}</li>'
+
+    # build the plain text body, with a short explanation above the list of decisions copied straight from the decisions log
+    plain_text = (
+        f'The middle school daily attendance script found {decision_count} situation(s) that need review in PowerSchool.\n'
+        f'For conflicting or mixed absence codes, no daily attendance code was written, so a decision needs to be made.\n'
+        f'For special day codes, the special code was still written as the daily code, but the other meeting codes that day should be checked.\n\n'
+        f'Date | Building | Student (Student Number) | Issue\n'
+        f'{decisions}\n'
+    )
+    html_content = (
+        f'<p>The middle school daily attendance script found {decision_count} situation(s) that need review in PowerSchool.</p>'
+        f'<p>For conflicting or mixed absence codes, <b>no daily attendance code was written, so a decision needs to be made.</b></p>'
+        f'<p>For special day codes, the special code was still written as the daily code, but <u>the other meeting codes that day should be checked.</u></p>'
+        f'<p>Date | Building | Student (Student Number) | Issue</p>'
+        f'<ul>{decision_items}</ul>'
+    )
+
+
+    try:
+        creds = get_google_credentials()
+        service = build('gmail', 'v1', credentials=creds)  # build the Gmail API connection using the loaded credentials
+
+        mime_message = EmailMessage()
+        mime_message['To'] = to_email  # already swapped to the test email above if it's a test run
+        mime_message['From'] = formataddr((FROM_NAME, FROM_ADDRESS))  # -> 'D118 Technology Department <do_not_reply@d118.org>'
+        subject_prefix = '[TEST] ' if TEST_RUN else ''  # flag test emails in the subject so they are never mistaken for the real thing
+        mime_message['Subject'] = f'{subject_prefix}{DECISION_EMAIL_SUBJECT} - {SCRIPT_RUN_DATE.strftime("%Y-%m-%d")}'
+        # Set plain text as the base content, then add HTML as the preferred alternative
+        mime_message.set_content(plain_text)
+        mime_message.add_alternative(html_content, subtype='html')
+
+        # the Gmail API needs the whole message as a base64url encoded string in the raw field of the request body
+        encoded_message = base64.urlsafe_b64encode(mime_message.as_bytes()).decode()
+        create_message = {'raw': encoded_message}
+        send_result = service.users().messages().send(userId='me', body=create_message).execute()  # 'me' means the account that authorized the token
+        print(f'INFO: Notification email sent to {to_email}, message ID {send_result["id"]}')
+        print(f'INFO: Notification email sent to {to_email}, message ID {send_result["id"]}', file=log)
+    except HttpError as er:
+        print(f'ERROR: Google API error while sending the notification email: {er}')
+        print(f'ERROR: Google API error while sending the notification email: {er}', file=log)
+    except Exception as er:
+        print(f'ERROR while sending the notification email: {er}')
+        print(f'ERROR while sending the notification email: {er}', file=log)
 
 def process_absences_by_minutes(ps: any, cur: any, daily_code_ids: dict, calendar_day: int, year_id: int, school: int, bell_schedule_id: int, cycle_day_letter: str) -> set[int]:
     """Process every student with any absence code, deciding their daily code from their minutes present, and return the set of student IDs that should keep whatever daily code they now have."""
@@ -346,8 +480,9 @@ def process_absences_by_minutes(ps: any, cur: any, daily_code_ids: dict, calenda
 
         if day['code_conflicts']:  # two sections disagreed on the absence code somewhere in their day, so a human needs to decide before any daily code is written
             for conflict in day['code_conflicts']:
-                print(f'ERROR: Student {stu_name} with student number {stu_num} has conflicting absence codes {conflict["codes"]} in period {conflict["period_number"]}, no daily code written')
-                print(f'ERROR: Student {stu_name} with student number {stu_num} has conflicting absence codes {conflict["codes"]} in period {conflict["period_number"]}, no daily code written', file=log)
+                print(f'WARN: Student {stu_name} with student number {stu_num} has conflicting absence codes {conflict["codes"]} in period {conflict["period_number"]}, no daily code written')
+                print(f'WARN: Student {stu_name} with student number {stu_num} has conflicting absence codes {conflict["codes"]} in period {conflict["period_number"]}, no daily code written', file=log)
+                record_decision(school, stu_name, stu_num, f'Conflicting absence codes {", ".join(conflict["codes"])} in period {conflict["period_number"]}')  # add to the decisions log that gets emailed at the end
             handled_students.add(stu_id)  # protect them from the present override pass, since any existing code may have been a deliberate human decision
             continue
 
@@ -371,8 +506,9 @@ def process_absences_by_minutes(ps: any, cur: any, daily_code_ids: dict, calenda
 
         if len(types_with_minutes) > 1:  # mixed absence types, so a human has to decide which daily code is appropriate
             minute_summary = ', '.join(f'{day["absent_minutes"][abs_type]} minutes {abs_type}' for abs_type in types_with_minutes)
-            print(f'ERROR: Student {stu_name} with student number {stu_num} has multiple absence types today ({minute_summary}) and needs a manual decision, no daily code written')
-            print(f'ERROR: Student {stu_name} with student number {stu_num} has multiple absence types today ({minute_summary}) and needs a manual decision, no daily code written', file=log)
+            print(f'WARN: Student {stu_name} with student number {stu_num} has multiple absence types today ({minute_summary}) and needs a manual decision, no daily code written')
+            print(f'WARN: Student {stu_name} with student number {stu_num} has multiple absence types today ({minute_summary}) and needs a manual decision, no daily code written', file=log)
+            record_decision(school, stu_name, stu_num, f'Multiple absence types in one day ({minute_summary}), present {day["present_minutes"]} of {day["total_minutes"]} minutes. Needs a final decision of daily code')  # add to the decisions log that gets emailed at the end
             handled_students.add(stu_id)  # protect them from the present override pass, since any existing code was a deliberate human decision
             continue
 
@@ -438,6 +574,8 @@ def process_special_day_codes(ps: any, cur: any, calendar_day: int, year_id: int
                 if other_codes:  # conflicting codes are the more serious case, since somebody entered something that contradicts the special code
                     print(f'ERROR: Student {stu_name} with student number {stu_num} also has other codes today besides special code {special_code}: {other_codes}')
                     print(f'ERROR: Student {stu_name} with student number {stu_num} also has other codes today besides special code {special_code}: {other_codes}', file=log)
+                    other_code_list = ', '.join(sorted(other_codes))  # sorted and joined so the email reads cleanly instead of showing a python set
+                    record_decision(school, stu_name, stu_num, f'Special day code {special_code} written, but also has other meeting codes {other_code_list}. Verify special absence and remove other codes')  # add to the decisions log that gets emailed at the end
 
             base_comment = f"Auto-generated from presence of meeting code {special_code} which overrides any other attendance meeting codes for the day"
             apply_daily_code(ps, cur, stu_name, stu_num, stu_id, special_code, special_code_id, base_comment, calendar_day, year_id, school)
@@ -516,7 +654,8 @@ def process_present_overrides(ps: any, cur: any, handled_students: set[int], ove
         print(f'ERROR while processing present overrides for building {school} for {TODAY}: {er}', file=log)
 
 if __name__ == '__main__':
-    with open('MiddleSchoolAttConversionLog.txt', 'w') as log:
+    # the decisions log is opened alongside the main log and rewritten every run, so it only ever holds this run's decisions
+    with open('MiddleSchoolAttConversionLog.txt', 'w') as log, open(DECISION_LOG_FILE, 'w') as decision_log:
         startTime = datetime.datetime.now()
         startTime = startTime.strftime('%H:%M:%S')
         print(f'Execution started at {startTime}')
@@ -597,6 +736,10 @@ if __name__ == '__main__':
             print(f'ERROR while connecting to database: {er}')
             print(f'ERROR while connecting to database: {er}', file=log)
             exit(1)
+
+        # push everything written to the decisions log out to disk so it can be read back, then email it if anything needs a decision
+        decision_log.flush()
+        send_decision_email()
 
         endTime = datetime.datetime.now()
         endTime = endTime.strftime('%H:%M:%S')
