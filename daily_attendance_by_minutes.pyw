@@ -84,7 +84,7 @@ ADMIN_PRESENT_OVERRIDE_CODE = 'PRM'  # the code to override any existing code wi
 ADMIN_OVERRIDE_CHECK_CODES = ['AB', 'HA', 'UA', 'UH', 'OSS', 'OSSH', *SPECIAL_ONLY_DAY_CODES]  # every daily code the end-of-day present override pass should look for when deciding if a student needs correcting back to present. E-learning/PEL is intentionally excluded from this list
 OVERRIDE_EXISTING_DAYCODE = True  # Whether to override existing daily attendance codes for the day, so codes whose underlying meeting attendance has since changed get corrected
 
-DRY_RUN = True  # If True, will not make any changes, just log what would be done
+DRY_RUN = False  # If True, will not make any changes, just log what would be done
 TEST_RUN = False  # If True, will not make any changes (same as a dry run), and the decisions email goes to TEST_EMAIL instead of the real recipient
 TEST_EMAIL = ''  # the address the decisions email is sent to during a test run. Normally left blank, only filled in while testing
 
@@ -165,8 +165,8 @@ def get_calendar_day_info(cur: any, school_id: int) -> tuple | None:
         print(f'DBUG: Calendar day ID {result[0]}, bell schedule ID {result[1]}, cycle day letter {result[2]} for building {school_id} on {TODAY}', file=log)
         return (result[0], result[1], result[2])
     else:
-        print(f'ERROR: Could not find a complete calendar day record for building {school_id} on {TODAY}, it is likely a non-attendance day')
-        print(f'ERROR: Could not find a complete calendar day record for building {school_id} on {TODAY}, it is likely a non-attendance day', file=log)
+        print(f'WARN: Could not find a complete calendar day record for building {school_id} on {TODAY}, it is likely a non-attendance day')
+        print(f'WARN: Could not find a complete calendar day record for building {school_id} on {TODAY}, it is likely a non-attendance day', file=log)
         return None
 
 def get_student_schedule(cur: any, student_id: int, student_number: str, school_id: int, bell_schedule_id: int, cycle_day_letter: str) -> list:
@@ -571,9 +571,9 @@ def process_special_day_codes(ps: any, cur: any, calendar_day: int, year_id: int
             if periods and matching_periods < len(periods):  # the special code does not cover their whole day, which should not normally happen
                 print(f'WARN: Student {stu_name} with student number {stu_num} has special code {special_code} in only {matching_periods} of their {len(periods)} scheduled periods')
                 print(f'WARN: Student {stu_name} with student number {stu_num} has special code {special_code} in only {matching_periods} of their {len(periods)} scheduled periods', file=log)
-                if other_codes:  # conflicting codes are the more serious case, since somebody entered something that contradicts the special code
-                    print(f'ERROR: Student {stu_name} with student number {stu_num} also has other codes today besides special code {special_code}: {other_codes}')
-                    print(f'ERROR: Student {stu_name} with student number {stu_num} also has other codes today besides special code {special_code}: {other_codes}', file=log)
+                if other_codes:  # conflicting codes means somebody entered something that contradicts the special code
+                    print(f'WARN: Student {stu_name} with student number {stu_num} also has other codes today besides special code {special_code}: {other_codes}')
+                    print(f'WARN: Student {stu_name} with student number {stu_num} also has other codes today besides special code {special_code}: {other_codes}', file=log)
                     other_code_list = ', '.join(sorted(other_codes))  # sorted and joined so the email reads cleanly instead of showing a python set
                     record_decision(school, stu_name, stu_num, f'Special day code {special_code} written, but also has other meeting codes {other_code_list}. Verify special absence and remove other codes')  # add to the decisions log that gets emailed at the end
 
@@ -691,8 +691,8 @@ if __name__ == '__main__':
                                 # the calendar day may not exist for non-attendance days like holiday/summer breaks, which can fall within the lookback window - skip this building/date rather than treating it as fatal
                                 calendar_info = get_calendar_day_info(cur, school)
                                 if calendar_info is None:
-                                    print(f'ERROR: No usable calendar day found for building {school} on {TODAY}, likely a non-attendance day, skipping')
-                                    print(f'ERROR: No usable calendar day found for building {school} on {TODAY}, likely a non-attendance day, skipping', file=log)
+                                    print(f'WARN: No usable calendar day found for building {school} on {TODAY}, likely a non-attendance day, skipping')
+                                    print(f'WARN: No usable calendar day found for building {school} on {TODAY}, likely a non-attendance day, skipping', file=log)
                                     continue
                                 calendar_day, bell_schedule_id, cycle_day_letter = calendar_info
 
